@@ -73,6 +73,12 @@ Result: Never stop coding, minimal cost + 20-40% token savings via RTK
 
 ## ⚡ Quick Start
 
+### Install this fork on Windows
+
+From this checkout, run `./scripts/install-gateway.ps1` in PowerShell. It builds and installs the `9router-gateway` command in `%APPDATA%\npm`, which should be on your user PATH. Then run `9router-gateway` from any directory. The dashboard opens at `http://localhost:20128`, and the fork stores its settings in `%APPDATA%\9router-gateway` by default.
+
+To pull in new commits from both your GitHub fork (`origin`) and MrAlony's fork (`friend`), commit or stash your local edits on the `9router-gateway` branch, then run `./scripts/install-gateway.ps1 -Sync`. It merges both branches and reinstalls the command from the combined checkout. If Git reports a conflict, resolve it and complete the merge before rerunning the script. Run `git push origin 9router-gateway` to share the merged branch on your GitHub fork.
+
 **1. Install globally:**
 
 ```bash

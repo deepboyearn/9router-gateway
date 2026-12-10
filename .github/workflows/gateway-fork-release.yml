@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           npm --prefix cli pkg set "name=$FORK_PACKAGE" "bin.9router-gateway=./cli.js"
-          npm --prefix cli pkg delete bin.9router
+          npm --prefix cli pkg delete private
           npm install --no-audit --no-fund --no-package-lock
           npm --prefix cli install --ignore-scripts --no-audit --no-fund --no-package-lock
           npm --prefix tests install --no-audit --no-fund --no-package-lock
@@ -66,6 +66,7 @@ jobs:
           mkdir -p .scratch/package .scratch/unpacked
           npm pack ./cli --pack-destination .scratch/package --ignore-scripts
           tar -xzf .scratch/package/*.tgz -C .scratch/unpacked
+          NODE_PATH="$PWD/cli/node_modules" node .scratch/unpacked/package/cli.js --version
           node tests/inference-gateway-smoke.mjs .scratch/unpacked/package/app
       - name: Publish the tested package
         if: steps.upstream.outputs.version != ''
