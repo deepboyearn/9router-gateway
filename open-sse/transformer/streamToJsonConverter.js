@@ -4,6 +4,8 @@
  * Used when client requests non-streaming but provider forces streaming (e.g., Codex)
  */
 
+import { readResponsesJsonChunk } from "../utils/responsesJsonIdleTimeout.js";
+
 /**
  * Process a single SSE message and update state accordingly.
  */
@@ -12,15 +14,15 @@ function processSSEMessage(msg, state) {
 
   const eventMatch = msg.match(/^event:\s*(.+)$/m);
   const dataMatch = msg.match(/^data:\s*(.+)$/m);
-  if (!eventMatch || !dataMatch) return;
+  if (!dataMatch) return;
 
-  const eventType = eventMatch[1].trim();
   const dataStr = dataMatch[1].trim();
   if (dataStr === "[DONE]") return;
 
   let parsed;
   try { parsed = JSON.parse(dataStr); }
   catch { return; }
+  const eventType = eventMatch?.[1].trim() || parsed?.type;
 
   if (eventType === "response.created") {
     state.responseId = parsed.response?.id || state.responseId;
@@ -29,6 +31,12 @@ function processSSEMessage(msg, state) {
     state.items.set(parsed.output_index ?? 0, parsed.item);
   } else if (eventType === "response.completed" || eventType === "response.done") {
     state.status = "completed";
+    const response = parsed.response;
+    state.responseId = response?.id || state.responseId;
+    state.created = response?.created_at || state.created;
+    if (Array.isArray(response?.output) && response.output.length > 0) {
+      state.items = new Map(response.output.entries());
+    }
     if (parsed.response?.usage) {
       state.usage.input_tokens = parsed.response.usage.input_tokens || 0;
       state.usage.output_tokens = parsed.response.usage.output_tokens || 0;
@@ -65,11 +73,11 @@ export async function convertResponsesStreamToJson(stream) {
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readResponsesJsonChunk(reader);
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
-      const messages = buffer.split("\n\n");
+      const messages = buffer.split(/\r?\n\r?\n/);
       buffer = messages.pop() || "";
 
       for (const msg of messages) {

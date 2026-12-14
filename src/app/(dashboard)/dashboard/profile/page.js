@@ -74,6 +74,30 @@ export default function ProfilePage() {
   const [proxyStatus, setProxyStatus] = useState({ type: "", message: "" });
   const [proxyLoading, setProxyLoading] = useState(false);
   const [proxyTestLoading, setProxyTestLoading] = useState(false);
+  const [gatewayPercent, setGatewayPercent] = useState("100");
+  const [gatewaySaving, setGatewaySaving] = useState(false);
+  const [gatewayMessage, setGatewayMessage] = useState("");
+
+  const saveGatewayTraffic = async (event) => {
+    event.preventDefault();
+    setGatewaySaving(true);
+    setGatewayMessage("");
+    try {
+      const response = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ inferenceGatewayTrafficPercent: Number(gatewayPercent) }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not save gateway traffic settings.");
+      setGatewayPercent(String(data.inferenceGatewayTrafficPercent));
+      setGatewayMessage("Saved. Applies to new requests.");
+    } catch (error) {
+      setGatewayMessage(error.message);
+    } finally {
+      setGatewaySaving(false);
+    }
+  };
 
   const [isRemoteHost, setIsRemoteHost] = useState(false);
   useEffect(() => {
@@ -86,6 +110,7 @@ export default function ProfilePage() {
       .then((res) => res.json())
       .then((data) => {
         setSettings(data);
+        setGatewayPercent(String(data?.inferenceGatewayTrafficPercent ?? 100));
         setOidcForm({
           authMode: data?.authMode || "password",
           oidcIssuerUrl: data?.oidcIssuerUrl || "",
@@ -772,16 +797,17 @@ export default function ProfilePage() {
                 <p className="text-sm text-text-muted">Running on your machine</p>
               </div>
             </div>
-            <div className="inline-flex p-1 rounded-lg bg-black/5 dark:bg-white/5 w-full sm:w-auto">
+            <div className="inline-flex p-1 rounded-full lg-inset w-full sm:w-auto">
               {["light", "dark", "system"].map((option) => (
                 <button
                   key={option}
                   type="button"
+                  aria-pressed={theme === option}
                   onClick={() => setTheme(option)}
                   className={cn(
-                    "flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-md font-medium transition-all flex-1 sm:flex-initial",
+                    "flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-full font-medium transition-all flex-1 sm:flex-initial",
                     theme === option
-                      ? "bg-white dark:bg-white/10 text-text-main shadow-sm"
+                      ? "bg-[#e56a4a] text-white shadow-sm"
                       : "text-text-muted hover:text-text-main"
                   )}
                 >
@@ -845,7 +871,7 @@ export default function ProfilePage() {
           </div>
           <button
             onClick={() => setLangOpen(true)}
-            className="flex items-center justify-between w-full p-3 rounded-lg bg-bg border border-border hover:border-primary/50 transition-colors"
+            className="flex items-center justify-between w-full p-3 rounded-lg bg-bg border border-border hover:border-brand-500/50 transition-colors"
             data-i18n-skip="true"
           >
             <span className="text-sm text-text-muted">Display language</span>
@@ -856,7 +882,7 @@ export default function ProfilePage() {
         {/* Security */}
         <Card>
           <div className="flex items-center gap-3 mb-4">
-            <div className="p-2 rounded-lg bg-primary/10 text-primary shrink-0">
+            <div className="p-2 rounded-lg bg-brand-500/10 text-primary shrink-0">
               <span className="material-symbols-outlined text-[20px]">shield</span>
             </div>
             <h3 className="text-base sm:text-lg font-semibold">Security</h3>
@@ -968,14 +994,15 @@ export default function ProfilePage() {
               {/* SSO Protocol Switcher Tabs */}
               <div className="flex flex-col gap-2">
                 <label className="font-medium text-sm sm:text-base">SSO Protocol</label>
-                <div className="flex p-1 rounded-lg bg-black/5 dark:bg-white/5 border border-border">
+                <div className="flex p-1 rounded-full lg-inset">
                   <button
                     type="button"
+                    aria-pressed={ssoTypeTab === "saml"}
                     onClick={() => setSsoTypeTab("saml")}
                     className={cn(
-                      "flex-1 py-1.5 px-3 rounded-md font-medium text-xs sm:text-sm transition-all text-center",
+                      "flex-1 py-1.5 px-3 rounded-full font-medium text-xs sm:text-sm transition-all text-center",
                       ssoTypeTab === "saml"
-                        ? "bg-white dark:bg-white/10 text-text-main shadow-sm"
+                        ? "bg-[#e56a4a] text-white shadow-sm"
                         : "text-text-muted hover:text-text-main"
                     )}
                   >
@@ -983,11 +1010,12 @@ export default function ProfilePage() {
                   </button>
                   <button
                     type="button"
+                    aria-pressed={ssoTypeTab === "oidc"}
                     onClick={() => setSsoTypeTab("oidc")}
                     className={cn(
-                      "flex-1 py-1.5 px-3 rounded-md font-medium text-xs sm:text-sm transition-all text-center",
+                      "flex-1 py-1.5 px-3 rounded-full font-medium text-xs sm:text-sm transition-all text-center",
                       ssoTypeTab === "oidc"
-                        ? "bg-white dark:bg-white/10 text-text-main shadow-sm"
+                        ? "bg-[#e56a4a] text-white shadow-sm"
                         : "text-text-muted hover:text-text-main"
                     )}
                   >
@@ -1032,7 +1060,7 @@ export default function ProfilePage() {
                         className={cn(
                           "text-left rounded-lg border p-3 transition-colors",
                           active
-                            ? "border-primary bg-primary/5"
+                            ? "border-brand-500 bg-brand-500/5"
                             : "border-border bg-bg hover:bg-black/5 dark:hover:bg-white/5"
                         )}
                         disabled={loading || oidcLoading || samlLoading}
@@ -1076,7 +1104,7 @@ export default function ProfilePage() {
 
                     {showSamlGuide && (
                       <div className="p-4 border-t border-border bg-surface/30 text-xs text-text-main flex flex-col gap-3">
-                        <div className="p-2.5 rounded border border-primary/20 bg-primary/5 text-primary text-xs">
+                        <div className="p-2.5 rounded border border-brand-500/20 bg-brand-500/5 text-primary text-xs">
                           <p className="font-semibold mb-1">🔑 Required Service Provider (SP) Values for your IdP Setup:</p>
                           <ul className="list-disc pl-4 space-y-1 font-mono text-[11px]">
                             <li>
@@ -1151,7 +1179,7 @@ export default function ProfilePage() {
                   </div>
 
                   {/* Quick Import Card */}
-                  <div className="p-3 rounded-lg border border-dashed border-primary/40 bg-primary/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="p-3 rounded-lg border border-dashed border-brand-500/40 bg-brand-500/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <p className="font-medium text-sm text-text-main">1-Click IdP Metadata XML Import</p>
                       <p className="text-xs text-text-muted">Auto-fill SSO URL, Issuer & Cert from XML metadata</p>
@@ -1527,6 +1555,29 @@ export default function ProfilePage() {
               <span className="material-symbols-outlined text-[20px]">wifi</span>
             </div>
             <h3 className="text-base sm:text-lg font-semibold">Network</h3>
+          </div>
+
+          <div className="mb-5 border-b border-border pb-5">
+            <p className="font-medium">Inference gateway</p>
+            {settings.inferenceGatewayConfigured ? (
+              <form onSubmit={saveGatewayTraffic} className="mt-2 flex flex-col gap-2">
+                <p className="text-sm text-text-muted">
+                  Set the share sent to Sleev or your configured gateway. Other requests go directly to providers through 9router-gateway.
+                </p>
+                <div className="flex flex-wrap items-end gap-2">
+                  <Input label="Traffic through gateway (%)" type="number" min="0" max="100" step="1" required
+                    value={gatewayPercent} onChange={(event) => setGatewayPercent(event.target.value)} disabled={gatewaySaving} />
+                  {[0, 10, 50, 100].map(percent => (
+                    <Button key={percent} type="button" variant="secondary" disabled={gatewaySaving}
+                      onClick={() => setGatewayPercent(String(percent))}>
+                      {percent === 0 ? "Off" : percent === 100 ? "All" : `${percent}%`}
+                    </Button>
+                  ))}
+                  <Button type="submit" disabled={gatewaySaving}>{gatewaySaving ? "Saving…" : "Save"}</Button>
+                </div>
+                {gatewayMessage && <p className="text-sm" role="status">{gatewayMessage}</p>}
+              </form>
+            ) : <p className="text-sm text-text-muted">No inference gateway is configured for this instance.</p>}
           </div>
 
           <div className="flex flex-col gap-4">

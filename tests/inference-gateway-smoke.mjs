@@ -33,6 +33,21 @@ const provider = await listen(async (req, res) => {
   }
   const body = await new Response(Readable.toWeb(req)).json();
   providerCalls.push(body);
+  if (body.model === "worker-model" && req.url !== "/v1/responses") {
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "unsupported_endpoint" } }));
+    return;
+  }
+  if (body.model === "empty-smoke-model") {
+    const chunk = (delta, finish_reason) => "data: " + JSON.stringify({
+      id: "empty-smoke", object: "chat.completion.chunk", created: 1, model: body.model,
+      choices: [{ index: 0, delta, finish_reason }],
+    }) + "\n\n";
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(chunk({ reasoning_content: "Thinking" }, null));
+    res.end(chunk({}, "stop") + "data: [DONE]\n\n");
+    return;
+  }
   if (req.url === "/v1/responses") {
     const event = { type: "response.completed", response: { output: [{
       id: "msg_worker",
@@ -196,9 +211,12 @@ try {
   assert.equal(providerCalls[5].tools[0].function.parameters.properties.items.items.type, "integer");
 
   const { node: workerProvider } = await configure("provider-nodes", {
-    name: "Worker Responses smoke provider", prefix: "worker", apiType: "responses", baseUrl: provider.url + "/v1",
+    name: "Worker Responses smoke provider", prefix: "worker", apiType: "chat", baseUrl: provider.url + "/v1",
   });
   await configure("providers", { provider: workerProvider.id, name: "Worker smoke", apiKey: "mock-worker-key" });
+  await configure("provider-nodes/" + workerProvider.id, {
+    name: workerProvider.name, prefix: "worker", apiType: "responses", baseUrl: provider.url + "/v1",
+  }, "PUT");
   const worker = await call(router, "/v1/chat/completions", {
     model: workerProvider.id + "/worker-model",
     userAgent: "antigravity",
@@ -240,19 +258,26 @@ try {
     }
   }
 
-  const vision = await call(router, "/v1/chat/completions", {
-    model: node.id + "/subq-savant-1.4",
+  await configure("models/custom", { providerAlias: node.id, id: "user-added-model", caps: { vision: true } });
+  const imageRequest = {
+    model: node.id + "/user-added-model(low)",
     stream: true,
     messages: [{ role: "user", content: [
       { type: "text", text: "Identify this image" },
       { type: "image_url", image_url: { url: "data:image/png;base64,aW1hZ2U=" } },
     ] }],
-  });
+  };
+  const vision = await call(router, "/v1/chat/completions", imageRequest);
   assert.equal(vision.status, 200, await vision.clone().text());
   assert.match(await vision.text(), /gateway verified/);
   assert.ok(providerCalls.at(-1).messages[0].content.some(part =>
     part.type === "image_url" && part.image_url.url === "data:image/png;base64,aW1hZ2U="
   ));
+  await configure("models/custom", { providerAlias: node.id, id: "user-added-model", caps: { vision: false } });
+  const textOnly = await call(router, "/v1/chat/completions", imageRequest);
+  assert.equal(textOnly.status, 200);
+  await textOnly.text();
+  assert.doesNotMatch(JSON.stringify(providerCalls.at(-1).messages), /image_url/);
 
   if (gateway) {
     await new Promise((resolve) => gateway.server.close(resolve));
@@ -264,11 +289,62 @@ try {
     const unavailable = await call(mitm.url, "/v1internal:generateContent", antigravityBody);
     assert.equal(unavailable.status, 502);
     await unavailable.body.cancel();
-    assert.equal(providerCalls.length, 10, "Requests must stop before the model provider when the gateway is down");
+    assert.equal(providerCalls.length, 11, "Requests must stop before the model provider when the gateway is down");
+
+    await configure("settings", { inferenceGatewayTrafficPercent: 0 }, "PATCH");
+    const bypassed = await call(mitm.url, "/chat/completions");
+    assert.equal(bypassed.status, 200, await bypassed.clone().text());
+    assert.match(await bypassed.text(), /gateway verified/);
+    const callback = await fetch(router + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: calls[0].auth },
+      body: "{}",
+    });
+    assert.equal(callback.status, 400, "Existing callback should retain authorization after switching off");
+    await callback.body.cancel();
+
+    for (const [percent, attempts] of [[50, 2], [10, 10], [100, 1]]) {
+      await configure("settings", { inferenceGatewayTrafficPercent: percent }, "PATCH");
+      for (let i = 0; i < attempts; i++) {
+        const result = await call(router, "/v1/chat/completions");
+        assert.equal(result.status, i === attempts - 1 ? 502 : 200);
+        await result.text();
+      }
+    }
+    const invalid = await fetch(router + "/api/settings", {
+      method: "PATCH", headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ inferenceGatewayTrafficPercent: 101 }),
+    });
+    assert.equal(invalid.status, 400);
+    const settings = await fetch(router + "/api/settings", { headers: { cookie } });
+    assert.equal(settings.status, 200);
+    const saved = await settings.json();
+    assert.equal(saved.inferenceGatewayConfigured, true);
+    assert.equal(saved.inferenceGatewayTrafficPercent, 100);
   }
   const discovery = await fetch(router + "/v1/models", { headers: { authorization: "Bearer " + key } });
   assert.equal(discovery.status, 200);
   await discovery.body.cancel();
+  await configure("settings", { inferenceGatewayTrafficPercent: 0 }, "PATCH");
+  const empty = await call(router, "/v1/chat/completions", { ...body, model: node.id + "/empty-smoke-model" });
+  const emptyStream = await empty.text();
+  assert.equal(empty.status, 200, emptyStream);
+  assert.match(emptyStream, /"code":"empty_completion"/);
+  assert.doesNotMatch(emptyStream, /"finish_reason":"stop"/);
+  assert.match(emptyStream, /data: \[DONE\]/);
+  const workerJson = await call(router, "/v1/chat/completions", {
+    ...body, model: "worker/worker-model", stream: false,
+  });
+  assert.equal(workerJson.status, 200, await workerJson.clone().text());
+  assert.equal((await workerJson.json()).choices[0].message.content, "worker completed");
+  assert.equal(providerCalls.at(-1).stream, true);
+  const validation = await configure("provider-nodes/validate", {
+    type: "openai-compatible", apiType: "responses", baseUrl: provider.url + "/v1",
+    modelId: "worker-model", apiKey: "mock-worker-key",
+  });
+  assert.deepEqual(validation, { valid: true, method: "responses" });
+  assert.equal(providerCalls.at(-1).stream, true);
+  assert.equal(providerCalls.at(-1).input, "ping");
   console.log("Chat Completions, Responses, Messages, Gemini and mapped MITM streaming passed with a post-start alias");
   if (gateway) console.log("Gateway transform and fail-closed checks passed");
 } catch (error) {
