@@ -7,11 +7,13 @@ const dns = require("dns");
 const { promisify } = require("util");
 const { execSync } = require("child_process");
 const { log, err, dumpRequest, createResponseDumper, clearDumpDir } = require("./logger");
+const { collectBodyRaw, decodeBody } = require("./body");
 const { IS_DEV, LSOF_BIN, TARGET_HOSTS, URL_PATTERNS, MODEL_SYNONYMS, MODEL_PATTERNS, MODEL_NO_MAP, getToolForHost, isChatRequest, isAntigravityWebSearch, isDefaultModelMapping, resolveMappedModel, blocksInferenceGatewayPassthrough, extractModel } = require("./config");
 const { DATA_DIR, MITM_DIR } = require("./paths");
 const { generateCert, getCertForDomain } = require("./cert/generate");
 const { getMitmAlias } = require("./dbReader");
 const { applyAntigravityIdeVersionOverride } = require("./antigravityIdeVersion");
+const { rewriteCatalogResponse } = require("./antigravityCatalog");
 const LOCAL_PORT = 443;
 const IS_WIN = process.platform === "win32";
 const ENABLE_FILE_LOG = IS_DEV;
@@ -87,15 +89,6 @@ async function resolveTargetIP(hostname) {
   return cachedTargetIPs[hostname].ip;
 }
 
-function collectBodyRaw(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", chunk => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
 function getMappedModel(tool, model) {
   if (!model) return null;
   try {
@@ -109,7 +102,7 @@ function getMappedModel(tool, model) {
  * so it's both forwarded to client AND passed to the callback for inspection.
  * Also tees full stream into a dump file when ENABLE_FILE_LOG is on.
  */
-async function passthrough(req, res, bodyBuffer, onResponse, nativeWebSearch = false, allowDefaultPassthrough = false) {
+async function passthrough(req, res, bodyBuffer, onResponse, nativeWebSearch = false, allowDefaultPassthrough = false, transformResponse) {
   const gatewayRequired = process.env.NINEROUTER_GATEWAY_REQUIRED === "1" ||
     Boolean(process.env.NINEROUTER_INFERENCE_GATEWAY_URL?.trim());
   if (gatewayRequired && blocksInferenceGatewayPassthrough(getToolForHost(req.headers.host), req, nativeWebSearch, allowDefaultPassthrough)) {
@@ -137,13 +130,13 @@ async function passthrough(req, res, bodyBuffer, onResponse, nativeWebSearch = f
   try {
     const proto = await negotiateAlpn(targetHost, gatewayRequired);
     if (proto === "h2") {
-      return await passthroughHttp2(req, res, bodyForForwarding, headersForForwarding, targetHost, onResponse, dumper, gatewayRequired);
+      return await passthroughHttp2(req, res, bodyForForwarding, headersForForwarding, targetHost, onResponse, dumper, gatewayRequired, transformResponse);
     }
   } catch (e) {
     err(`[mitm] ALPN negotiate failed: ${e.message}, fallback to HTTP/1.1`);
   }
 
-  return passthroughHttps(req, res, bodyForForwarding, headersForForwarding, targetHost, onResponse, dumper, gatewayRequired);
+  return passthroughHttps(req, res, bodyForForwarding, headersForForwarding, targetHost, onResponse, dumper, gatewayRequired, transformResponse);
 }
 
 // ── ALPN negotiation cache ────────────────────────────────────
@@ -168,7 +161,7 @@ async function negotiateAlpn(host, verifyUpstream) {
 }
 
 // HTTP/2 passthrough using node:http2 native
-async function passthroughHttp2(req, res, bodyBuffer, headers, targetHost, onResponse, dumper, verifyUpstream) {
+async function passthroughHttp2(req, res, bodyBuffer, headers, targetHost, onResponse, dumper, verifyUpstream, transformResponse) {
   const targetIP = await resolveTargetIP(targetHost);
   // HTTP/2 pseudo-headers required; strip HTTP/1.1-only headers
   const h2Headers = {};
@@ -211,18 +204,37 @@ async function passthroughHttp2(req, res, bodyBuffer, headers, targetHost, onRes
         if (k === "connection" || k === "keep-alive" || k === "transfer-encoding") continue;
         outHeaders[k] = v;
       }
-      res.writeHead(status, outHeaders);
+      if (!transformResponse) res.writeHead(status, outHeaders);
       if (dumper) dumper.writeHeader(status, outHeaders);
-
       const chunks = [];
       stream.on("data", chunk => {
         if (dumper) dumper.writeChunk(chunk);
-        if (onResponse) chunks.push(chunk);
-        res.write(chunk);
+        if (transformResponse) chunks.push(chunk);
+        else {
+          if (onResponse) chunks.push(chunk);
+          res.write(chunk);
+        }
       });
-      stream.on("end", () => {
+      stream.on("end", async () => {
         if (dumper) dumper.end();
-        if (!res.writableEnded) res.end();
+        if (transformResponse) {
+          try {
+            const transformed = await transformResponse(Buffer.concat(chunks), outHeaders, status);
+            if (transformed) {
+              res.writeHead(transformed.status || status, transformed.headers || outHeaders);
+              res.end(transformed.bodyBuffer);
+            } else {
+              res.writeHead(status, outHeaders);
+              res.end(Buffer.concat(chunks));
+            }
+          } catch (e) {
+            err(`[mitm] response transform failed: ${e.message}`);
+            res.writeHead(status, outHeaders);
+            res.end(Buffer.concat(chunks));
+          }
+        } else {
+          if (!res.writableEnded) res.end();
+        }
         if (onResponse) try { onResponse(Buffer.concat(chunks), outHeaders); } catch {}
         try { client.close(); } catch {}
         resolve();
@@ -240,7 +252,7 @@ async function passthroughHttp2(req, res, bodyBuffer, headers, targetHost, onRes
 }
 
 // Fallback: raw https.request HTTP/1.1 with custom DNS (bypasses /etc/hosts MITM loop)
-async function passthroughHttps(req, res, bodyBuffer, headers, targetHost, onResponse, dumper, verifyUpstream) {
+async function passthroughHttps(req, res, bodyBuffer, headers, targetHost, onResponse, dumper, verifyUpstream, transformResponse) {
   const targetIP = await resolveTargetIP(targetHost);
   const forwardReq = https.request({
     hostname: targetIP,
@@ -251,10 +263,10 @@ async function passthroughHttps(req, res, bodyBuffer, headers, targetHost, onRes
     servername: targetHost,
     rejectUnauthorized: verifyUpstream
   }, (forwardRes) => {
-    res.writeHead(forwardRes.statusCode, forwardRes.headers);
+    if (!transformResponse) res.writeHead(forwardRes.statusCode, forwardRes.headers);
     if (dumper) dumper.writeHeader(forwardRes.statusCode, forwardRes.headers);
 
-    if (!onResponse && !dumper) {
+    if (!onResponse && !dumper && !transformResponse) {
       forwardRes.pipe(res);
       return;
     }
@@ -262,12 +274,30 @@ async function passthroughHttps(req, res, bodyBuffer, headers, targetHost, onRes
     const chunks = [];
     forwardRes.on("data", chunk => {
       if (dumper) dumper.writeChunk(chunk);
-      if (onResponse) chunks.push(chunk);
-      res.write(chunk);
+      if (transformResponse) chunks.push(chunk);
+      else {
+        if (onResponse) chunks.push(chunk);
+        res.write(chunk);
+      }
     });
-    forwardRes.on("end", () => {
+    forwardRes.on("end", async () => {
       if (dumper) dumper.end();
-      res.end();
+      if (transformResponse) {
+        try {
+          const transformed = await transformResponse(Buffer.concat(chunks), forwardRes.headers, forwardRes.statusCode);
+          if (transformed) {
+            res.writeHead(transformed.status || forwardRes.statusCode, transformed.headers || forwardRes.headers);
+            res.end(transformed.bodyBuffer);
+          } else {
+            res.writeHead(forwardRes.statusCode, forwardRes.headers);
+            res.end(Buffer.concat(chunks));
+          }
+        } catch (e) {
+          err(`[mitm] response transform failed: ${e.message}`);
+          res.writeHead(forwardRes.statusCode, forwardRes.headers);
+          res.end(Buffer.concat(chunks));
+        }
+      } else res.end();
       if (onResponse) try { onResponse(Buffer.concat(chunks), forwardRes.headers); } catch { /* ignore */ }
     });
   });
@@ -293,23 +323,37 @@ const server = https.createServer(sslOptions, async (req, res) => {
       return;
     }
 
-    const bodyBuffer = await collectBodyRaw(req);
+    const rawBody = await collectBodyRaw(req);
+    let bodyBuffer = rawBody;
+    try {
+      bodyBuffer = await decodeBody(rawBody, req.headers["content-encoding"]);
+    } catch (e) {
+      err(`Failed to decode request body (${req.headers["content-encoding"] || "unknown"}): ${e.message}`);
+    }
     if (ENABLE_FILE_LOG) dumpRequest(req, bodyBuffer, "raw");
 
     // Anti-loop: skip requests from 9Router
     if (req.headers[INTERNAL_REQUEST_HEADER.name] === INTERNAL_REQUEST_HEADER.value) {
-      return passthrough(req, res, bodyBuffer);
+      return passthrough(req, res, rawBody);
     }
 
     const tool = getToolForHost(req.headers.host);
-    if (!tool) return passthrough(req, res, bodyBuffer);
+    if (!tool) return passthrough(req, res, rawBody);
 
     if (isAntigravityWebSearch(tool, req, bodyBuffer)) {
-      return passthrough(req, res, bodyBuffer, undefined, true);
+      return passthrough(req, res, rawBody, undefined, true);
     }
 
     // Kiro IDE posts chat to `/` with x-amz-target (not path /generateAssistantResponse)
-    if (!isChatRequest(tool, req)) return passthrough(req, res, bodyBuffer);
+    if (!isChatRequest(tool, req)) {
+      const isModelCatalog = tool === "antigravity" && req.method === "POST" &&
+        (req.url || "").split("?", 1)[0] === "/v1internal:fetchAvailableModels";
+      if (!isModelCatalog) return passthrough(req, res, rawBody);
+      return passthrough(req, res, rawBody, undefined, false, false, async (responseBody, responseHeaders) => {
+        const aliases = getMitmAlias("antigravity");
+        return rewriteCatalogResponse(responseBody, responseHeaders, aliases);
+      });
+    }
 
     // Cursor uses binary proto — model extraction not possible at this layer.
     // Delegate directly to handler which decodes proto internally.
@@ -323,16 +367,16 @@ const server = https.createServer(sslOptions, async (req, res) => {
     // tab-autocomplete) so latency-critical inline completion stays native. Silent — this
     // is by design, not a leak, and fires per keystroke. See MODEL_NO_MAP in config.js.
     if (model && (MODEL_NO_MAP[tool] || []).some((re) => re.test(model))) {
-      return passthrough(req, res, bodyBuffer);
+      return passthrough(req, res, rawBody);
     }
 
     const mappedModel = getMappedModel(tool, model);
     if (!mappedModel) {
-      return passthrough(req, res, bodyBuffer);
+      return passthrough(req, res, rawBody);
     }
 
     if (tool === "antigravity" && isDefaultModelMapping(mappedModel)) {
-      return passthrough(req, res, bodyBuffer, undefined, false, true);
+      return passthrough(req, res, rawBody, undefined, false, true);
     }
 
     return handlers[tool].intercept(req, res, bodyBuffer, mappedModel, passthrough);
